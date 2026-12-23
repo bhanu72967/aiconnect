@@ -3,7 +3,8 @@
 // browser with a PKCE challenge, a state and that address. Once the developer approves, the browser comes back
 // to the address with a code, which the command trades with its verifier for a token of scope `sites`. The
 // server answers that one request and closes. A sign in that does not come back within ten minutes ends the
-// command, through one timer.
+// command, through one timer. The gateway's address is read before the server listens: a gateway that is not an
+// http or https address is refused with the value it was given, and nothing keeps the command running after it.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -85,8 +86,24 @@ async function listenForCallback(state: string, timeoutMs: number): Promise<Call
   return { redirectUri: `http://127.0.0.1:${port}/callback`, code };
 }
 
-function authorizeUrl(gateway: string, fields: Record<string, string>): string {
-  const url = new URL(`${gateway}/signin`);
+// The address of the gateway's sign in, or a refusal that names the gateway. Read after the server opened, a refusal
+// left the server listening and its timer running: the command printed `Invalid URL`, hung until the ten minutes ran
+// out, then ended on the timer's rejection, which nothing awaited any more.
+function signInAddress(gateway: string): URL {
+  let url: URL | null = null;
+  try {
+    url = new URL(`${gateway}/signin`);
+  } catch {
+    // Refused below, with the same message as a scheme the sign in cannot come back from.
+  }
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+    throw new TypeError(`The gateway is not an http or https address: ${gateway}`);
+  }
+  return url;
+}
+
+function authorizeUrl(address: URL, fields: Record<string, string>): string {
+  const url = new URL(address);
   url.search = new URLSearchParams({
     response_type: 'code', client_id: CLI_CLIENT_ID, code_challenge_method: 'S256', scope: 'sites', ...fields,
   }).toString();
@@ -108,10 +125,11 @@ async function tradeCode(deps: SignInDeps, fields: Record<string, string>): Prom
 
 // The access token of scope `sites`, once the developer signs in and approves in the browser.
 export async function signIn(deps: SignInDeps): Promise<string> {
+  const address = signInAddress(deps.gateway);
   const { verifier, challenge } = pkcePair();
   const state = base64Url(randomBytes(16));
   const callback = await listenForCallback(state, deps.timeoutMs ?? SIGN_IN_MS);
-  const url = authorizeUrl(deps.gateway, { redirect_uri: callback.redirectUri, code_challenge: challenge, state });
+  const url = authorizeUrl(address, { redirect_uri: callback.redirectUri, code_challenge: challenge, state });
   deps.print(`Sign in to TensorPass and approve in your browser: ${url}`);
   deps.openBrowser(url);
   const code = await callback.code;
